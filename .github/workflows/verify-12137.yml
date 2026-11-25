@@ -1,0 +1,155 @@
+# TEMPORARY — verification of the #12137 fix on the fork only. Lives on the throwaway branch
+# `ci/verify-12137`; it is not part of `fix/12137-self-assignment-notification` nor of the upstream PR.
+name: verify-12137
+
+on:
+  push:
+    branches:
+      - ci/verify-12137
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      NX_LOAD_DOT_ENV_FILES: 'false'
+      NX_DAEMON: 'false'
+      NX_NO_CLOUD: 'true'
+      SPEC: task-create\.handler
+      HANDLER: packages/core/src/lib/tasks/commands/handlers/task-create.handler.ts
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3 # develop tip <- fix commit <- this workflow commit
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install dependencies (frozen lockfile, no install scripts)
+        run: yarn bootstrap:ci
+
+      - name: Toolchain and commit verification
+        run: |
+          info="node=$(node -v) yarn=$(yarn -v) nx=$(yarn --silent nx --version)"
+          commits="$(git log --format='%h %an <%ae> | %s' -3 | tr '\n' '; ')"
+          echo "$info"
+          echo "$commits"
+          echo "::notice title=toolchain::${info} | ${commits}"
+          df -h /
+
+      - name: Write the Jest result checker
+        run: |
+          cat > "$RUNNER_TEMP/check.cjs" <<'EOF'
+          // Reads a Jest --json report and checks it against what each phase must show.
+          //   baseline: original handler — the 4 bug tests fail on assertions about the self-notification,
+          //             the 2 guard tests pass, every suite compiled and ran.
+          //   fixed / neighbours: every test passes, and the 6 regression tests ran.
+          const fs = require('fs');
+          const [mode, file] = process.argv.slice(2);
+          const esc = (s) => String(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+          const strip = (s) => String(s).replace(/\x1b\[[0-9;]*m/g, '');
+          let failed = false;
+          const fail = (m) => { failed = true; console.log(`::error title=${mode}::${esc(m)}`); };
+          if (!fs.existsSync(file)) { fail(`no Jest report at ${file}: the run did not reach Jest`); process.exit(1); }
+          const r = JSON.parse(fs.readFileSync(file, 'utf8'));
+          const summary = `suites ${r.numTotalTestSuites} (passed ${r.numPassedTestSuites}, failed ${r.numFailedTestSuites}, runtime errors ${r.numRuntimeErrorTestSuites}); tests ${r.numTotalTests} (passed ${r.numPassedTests}, failed ${r.numFailedTests}, pending ${r.numPendingTests})`;
+          console.log(`::notice title=${mode}: summary::${esc(summary)}`);
+          const EXPECT_FAIL = new Set([
+            'sends no assignment notification for a task its creator made alone, and keeps them a member',
+            'notifies the other assignee only, addressed to them and sent by the creator',
+            'notifies every other assignee once, and not the creator who listed themselves',
+            'does not notify a caller who may change the selected employee and listed themselves'
+          ]);
+          for (const s of r.testResults) {
+            const name = s.name.split('/packages/').pop();
+            console.log(`suite ${s.status.toUpperCase()} ${name} (${s.assertionResults.length} tests)`);
+            if (s.testExecError || s.assertionResults.length === 0) {
+              fail(`${name} did not run (compile/config/runtime error): ${strip(s.message || s.failureMessage || '').slice(0, 900)}`);
+            }
+          }
+          const reg = r.testResults.find((s) => s.name.endsWith('task-create.handler.assignment.spec.ts'));
+          if (mode !== 'neighbours') {
+            if (!reg) { fail('task-create.handler.assignment.spec.ts was not run'); process.exit(1); }
+            if (reg.assertionResults.length !== 6) fail(`expected 6 regression tests, found ${reg.assertionResults.length}`);
+          }
+          for (const s of r.testResults) {
+            if (s === reg) continue;
+            for (const a of s.assertionResults) {
+              if (a.status === 'failed') fail(`${s.name.split('/packages/').pop()} > ${a.title}: ${strip((a.failureMessages || []).join(' ')).slice(0, 600)}`);
+            }
+          }
+          if (reg) {
+            for (const a of reg.assertionResults) {
+              const msg = strip((a.failureMessages || []).join('\n'));
+              const brief = msg.split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 8).join(' | ').slice(0, 700);
+              console.log(`::notice title=${mode}: ${a.status.toUpperCase()}::${esc(a.title + (brief ? ' — ' + brief : ''))}`);
+              if (msg) console.log(`----- ${a.title}\n${msg}\n-----`);
+              if (mode === 'baseline' && EXPECT_FAIL.has(a.title)) {
+                if (a.status !== 'failed') fail(`expected to FAIL on the original handler but ${a.status}: ${a.title}`);
+                else if (/TypeError|ReferenceError|SyntaxError|Cannot find module|is not a function/.test(msg)) fail(`failed for a non-assertion reason: ${a.title}: ${brief}`);
+                else if (!/expect\(/.test(msg)) fail(`failure is not a Jest assertion: ${a.title}: ${brief}`);
+                else if (!/creator-employee|Received number of calls: 2/.test(msg)) fail(`failure does not show the creator's self-notification: ${a.title}: ${brief}`);
+              } else if (a.status !== 'passed') {
+                fail(`expected to PASS but ${a.status}: ${a.title}: ${brief}`);
+              }
+            }
+          }
+          if (failed) process.exit(1);
+          console.log(`::notice title=${mode}: verdict::all expectations met`);
+          EOF
+
+      - name: Baseline — regression specs against the ORIGINAL handler (must fail on the bug only)
+        run: |
+          git checkout HEAD~2 -- "$HANDLER"
+          echo "Handler reverted to $(git rev-parse --short HEAD~2):"; git diff --stat HEAD -- "$HANDLER"
+          set +e
+          NODE_OPTIONS=--experimental-vm-modules yarn nx test core --testFile="$SPEC" --skip-nx-cache --ci --json --outputFile="$RUNNER_TEMP/baseline.json"
+          echo "jest exit code: $?"
+          set -e
+          git checkout HEAD -- "$HANDLER"
+          git diff --exit-code -- "$HANDLER"
+          node "$RUNNER_TEMP/check.cjs" baseline "$RUNNER_TEMP/baseline.json"
+
+      - name: Fixed — regression specs with the fix
+        if: ${{ !cancelled() }}
+        run: |
+          set +e
+          NODE_OPTIONS=--experimental-vm-modules yarn nx test core --testFile="$SPEC" --skip-nx-cache --ci --json --outputFile="$RUNNER_TEMP/fixed.json"
+          echo "jest exit code: $?"
+          set -e
+          node "$RUNNER_TEMP/check.cjs" fixed "$RUNNER_TEMP/fixed.json"
+
+      - name: Neighbours — task handlers, member updates, and employee-notification specs
+        if: ${{ !cancelled() }}
+        run: |
+          set +e
+          NODE_OPTIONS=--experimental-vm-modules yarn nx test core \
+            --testFile='src/lib/(tasks/commands/handlers/|tasks/task\.service\.(update-members|member-change)\.spec\.ts|employee-notification/)' \
+            --skip-nx-cache --ci --json --outputFile="$RUNNER_TEMP/neighbours.json"
+          echo "jest exit code: $?"
+          set -e
+          node "$RUNNER_TEMP/check.cjs" neighbours "$RUNNER_TEMP/neighbours.json"
+
+      - name: ESLint on the changed files
+        if: ${{ !cancelled() }}
+        run: |
+          set +e
+          out="$(cd packages/core && yarn eslint \
+            src/lib/tasks/commands/handlers/task-create.handler.ts \
+            src/lib/tasks/commands/handlers/task-create.handler.assignment.spec.ts 2>&1)"
+          status=$?
+          set -e
+          echo "$out"
+          summary="$(printf '%s' "$out" | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-500)"
+          echo "::notice title=eslint::exit=${status} ${summary:-clean}"
+          exit "$status"
